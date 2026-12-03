@@ -1,0 +1,88 @@
+name: Build splify2 feeds
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/feed.yml'
+      - 'scripts/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: splify2-feed
+  cancel-in-progress: false
+
+env:
+  PUBLISH_FEED: ${{ vars.PUBLISH_FEED }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download stable release packages
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://raw.githubusercontent.com/splify2/releases/main/version.json \
+            -o "$RUNNER_TEMP/version.json"
+          python3 scripts/download.py ipk site/24.10 --manifest "$RUNNER_TEMP/version.json"
+          python3 scripts/download.py apk site/25.12 --manifest "$RUNNER_TEMP/version.json"
+
+      - name: Build and verify 24.10 indexes
+        env:
+          FEED_SIGNING_KEY: ${{ secrets.FEED_USIGN_PRIVATE_KEY }}
+          FEED_PUBLIC_KEY: ${{ secrets.FEED_USIGN_PUBLIC_KEY }}
+        run: |
+          docker run --rm --user 0:0 --volume "$PWD:/work" \
+            --env PUBLISH_FEED --env FEED_SIGNING_KEY --env FEED_PUBLIC_KEY \
+            --entrypoint bash ghcr.io/openwrt/sdk:x86-64-24.10.5 \
+            -ec 'cd /builder; if [ ! -d scripts ]; then ./setup.sh; fi; bash /work/scripts/index.sh ipk /work/site 24.10'
+
+      - name: Build and verify 25.12 indexes
+        env:
+          FEED_SIGNING_KEY: ${{ secrets.FEED_APK_PRIVATE_KEY }}
+        run: |
+          docker run --rm --user 0:0 --volume "$PWD:/work" \
+            --env PUBLISH_FEED --env FEED_SIGNING_KEY \
+            --entrypoint bash ghcr.io/openwrt/sdk:x86-64-25.12.6 \
+            -ec 'cd /builder; if [ ! -d scripts ]; then ./setup.sh; fi; bash /work/scripts/index.sh apk /work/site 25.12'
+
+      - name: Prepare Pages artifact
+        if: vars.PUBLISH_FEED == 'true'
+        run: |
+          cat > site/index.html <<'EOF'
+          <!doctype html>
+          <html lang="en"><meta charset="utf-8"><title>splify2-feed</title>
+          <h1>splify2-feed</h1>
+          <p>Unofficial package feeds for OpenWrt 24.10 and 25.12.</p>
+          <p><a href="https://github.com/2Grey/splify2-feed#readme">Feed URLs and installation</a></p>
+          </html>
+          EOF
+
+      - uses: actions/upload-pages-artifact@v4
+        if: vars.PUBLISH_FEED == 'true'
+        with:
+          path: site
+
+  publish:
+    if: vars.PUBLISH_FEED == 'true'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment
